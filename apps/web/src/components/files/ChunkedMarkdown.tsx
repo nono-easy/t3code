@@ -8,6 +8,7 @@ import { useRef, type MouseEvent as ReactMouseEvent } from "react";
 import {
   githubHeadingSlug,
   normalizeMarkdownFragmentId,
+  normalizeSanitizedFragmentId,
 } from "~/components/chat/markdownFragments";
 import { hastPlainTextDeep } from "~/components/chat/markdownHast.logic";
 import { Spinner } from "~/components/ui/spinner";
@@ -366,7 +367,7 @@ export function ChunkedMarkdown(props: {
 
   // Numbers repeated heading slugs across the whole file, as a single render would, and
   // returns the piece holding the target with the id that piece rendered for it.
-  const findDocumentFragment = (normalizedId: string) => {
+  const findDocumentFragment = (normalizedId: string, fallbackId: string) => {
     const taken = new Set<string>();
     const pieces = items.flatMap((item) =>
       item.kind !== "chunk" || item.chunk.text.length > LARGE_MARKDOWN_CHUNK_MAX_CHARS
@@ -378,6 +379,8 @@ export function ChunkedMarkdown(props: {
         if (fragment.slug === null) taken.add(fragment.id);
       }
     }
+    // Accept older fragment forms only if no heading or explicit id matches exactly.
+    let fallback = null;
     const nextSuffix = new Map<string, number>();
     for (const { index, fragments } of pieces) {
       for (const fragment of fragments) {
@@ -393,9 +396,12 @@ export function ChunkedMarkdown(props: {
           taken.add(id);
         }
         if (id === normalizedId) return { index, id: fragment.id };
+        if (!fallback && normalizeSanitizedFragmentId(id) === fallbackId) {
+          fallback = { index, id: fragment.id };
+        }
       }
     }
-    return null;
+    return fallback;
   };
 
   const handleFragmentClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -418,11 +424,13 @@ export function ChunkedMarkdown(props: {
     const container = containerRef.current;
     if (!container) return;
 
-    const normalizedId = normalizeMarkdownFragmentId(href);
-    if (!normalizedId) return;
-    const isFootnoteTarget = Boolean(props.footnotes) && FOOTNOTE_TARGET_ID.test(normalizedId);
-    const refMatch =
-      props.footnotes && !isFootnoteTarget ? FOOTNOTE_REF_ID.exec(normalizedId) : null;
+    const decodedId = normalizeMarkdownFragmentId(href);
+    if (!decodedId) return;
+    const fallbackId = normalizeSanitizedFragmentId(decodedId);
+    const isFootnoteTarget = Boolean(props.footnotes) && FOOTNOTE_TARGET_ID.test(fallbackId);
+    const refMatch = props.footnotes && !isFootnoteTarget ? FOOTNOTE_REF_ID.exec(fallbackId) : null;
+    // Words prefixes footnote ids even before sanitization.
+    const normalizedId = isFootnoteTarget || refMatch ? `user-content-${fallbackId}` : decodedId;
 
     // The clicked piece first: without shared footnotes each piece keeps its own section.
     // Heading ids restart per piece, so a heading found here may not be the one the link names.
@@ -447,7 +455,7 @@ export function ChunkedMarkdown(props: {
       const index = findFootnoteRefChunkIndex(props.footnotes, fnNumber, occurrence);
       if (index !== null) destination = { index, id: normalizedId };
     } else {
-      destination = findDocumentFragment(normalizedId);
+      destination = findDocumentFragment(normalizedId, fallbackId);
     }
     if (destination === null) {
       if (!local) return;

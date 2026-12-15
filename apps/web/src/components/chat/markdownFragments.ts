@@ -13,7 +13,7 @@ function decodeMarkdownFragmentId(href: string): string {
   }
 }
 
-function normalizeSanitizedFragmentId(id: string): string {
+export function normalizeSanitizedFragmentId(id: string): string {
   let normalizedId = id;
   while (normalizedId.startsWith(SANITIZED_FRAGMENT_PREFIX)) {
     normalizedId = normalizedId.slice(SANITIZED_FRAGMENT_PREFIX.length);
@@ -22,8 +22,11 @@ function normalizeSanitizedFragmentId(id: string): string {
 }
 
 export function normalizeMarkdownFragmentId(hrefOrId: string): string {
-  const raw = hrefOrId.startsWith("#") ? decodeMarkdownFragmentId(hrefOrId) : hrefOrId;
-  return normalizeSanitizedFragmentId(raw);
+  // Only rendered ids have a sanitizer prefix. Further prefixes belong to the authored slug.
+  if (hrefOrId.startsWith("#")) return decodeMarkdownFragmentId(hrefOrId);
+  return hrefOrId.startsWith(SANITIZED_FRAGMENT_PREFIX)
+    ? hrefOrId.slice(SANITIZED_FRAGMENT_PREFIX.length)
+    : hrefOrId;
 }
 
 function findMarkdownFragmentTarget(anchor: HTMLAnchorElement, href: string): HTMLElement | null {
