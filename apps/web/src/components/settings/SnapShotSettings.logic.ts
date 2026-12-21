@@ -50,7 +50,9 @@ function snapShotSetupSummary(
   if (state.linuxBackend === "hyprland" && state.shortcutActionRegistered)
     return resolve(msg("Use your shortcut from another app"));
   if (state.shortcutRegistered)
-    return state.shortcutLabel ? resolve(msg("Ready to capture")) : resolve(msg("Shortcut saved"));
+    return state.mode === "portal" && !state.shortcutLabel
+      ? resolve(msg("Shortcut saved"))
+      : resolve(msg("Ready to capture"));
   return resolve(msg("Finish shortcut setup"));
 }
 
