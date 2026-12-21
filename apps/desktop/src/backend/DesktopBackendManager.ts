@@ -99,6 +99,8 @@ export interface DesktopBackendStartConfig extends BackendProcessContext {
   readonly bootstrap: DesktopBackendBootstrapValue;
   readonly bootstrapDelivery: DesktopBackendBootstrapDelivery;
   readonly httpBaseUrl: URL;
+  /** A second address for the same backend, probed only if the primary does not answer. */
+  readonly fallbackHttpBaseUrl?: URL;
   readonly captureOutput: boolean;
   readonly preflightFailure: Option.Option<PreflightFailure>;
   /** Set for a backend without a control channel; each evaluation yields a fresh probe. */
@@ -235,7 +237,7 @@ interface RunBackendProcessOptions extends DesktopBackendStartConfig {
   readonly trackProcess?: TrackBackendProcess;
   readonly onStarted?: (pid: number) => Effect.Effect<void>;
   readonly onExitObserved?: () => Effect.Effect<void>;
-  readonly onReady?: (pid: number) => Effect.Effect<void>;
+  readonly onReady?: (httpBaseUrl: URL, pid: number) => Effect.Effect<void>;
   readonly onReadinessFailure?: (error: BackendReadinessTimeoutError) => Effect.Effect<void>;
   readonly onOutput?: (
     streamName: BackendProcessOutputStream,
@@ -273,6 +275,11 @@ export interface DesktopBackendInstance {
   /** Timeout controls the warning; stop still waits for process teardown and exit. */
   readonly stop: (options?: { readonly timeout?: Duration.Duration }) => Effect.Effect<void>;
   readonly currentConfig: Effect.Effect<Option.Option<DesktopBackendStartConfig>>;
+  /** Reads the route and readiness from one state snapshot so they cannot disagree. */
+  readonly configAndSnapshot?: Effect.Effect<{
+    readonly config: Option.Option<DesktopBackendStartConfig>;
+    readonly snapshot: DesktopBackendSnapshot;
+  }>;
   readonly snapshot: Effect.Effect<DesktopBackendSnapshot>;
   readonly waitForReady: (timeout: Duration.Duration) => Effect.Effect<boolean>;
 }
@@ -396,6 +403,8 @@ const SHARED_READINESS_GRACE = Duration.sum(
   DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT,
   DEFAULT_BACKEND_READINESS_INTERVAL,
 );
+// When the fallback answers first, keep the preferred route's turn open for one probe budget.
+const FALLBACK_PREFERENCE_GRACE = DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT;
 
 interface HttpReadinessOptions extends BackendProcessContext {
   readonly timeout: Duration.Duration;
@@ -436,6 +445,67 @@ const waitForHttpReady = Effect.fnUntraced(function* (
       HttpClient.HttpClient,
       HttpClient.tap(client, () => noteAnswer),
     ),
+  );
+});
+
+interface PreferredHttpReadinessOptions extends HttpReadinessOptions {
+  readonly fallbackHttpBaseUrl: URL;
+}
+
+// Probes both routes for the same launch. The primary (WSL loopback) wins whenever it answers;
+// the fallback (distro IP) is used only after the primary does not answer within one probe budget.
+const waitForPreferredHttpReady = Effect.fnUntraced(function* (
+  options: PreferredHttpReadinessOptions,
+): Effect.fn.Return<URL, BackendReadinessTimeoutError, HttpClient.HttpClient> {
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const primaryReady = yield* Deferred.make<void>();
+      const fallbackReady = yield* Deferred.make<void>();
+      const primaryFiber = yield* waitForHttpReady(options).pipe(
+        Effect.tap(() => Deferred.succeed(primaryReady, undefined)),
+        Effect.asVoid,
+        Effect.forkScoped,
+      );
+      const fallbackFiber = yield* waitForHttpReady({
+        ...options,
+        httpBaseUrl: options.fallbackHttpBaseUrl,
+      }).pipe(
+        Effect.tap(() => Deferred.succeed(fallbackReady, undefined)),
+        Effect.asVoid,
+        Effect.forkScoped,
+      );
+
+      const bothFailed = Effect.all([Fiber.await(primaryFiber), Fiber.await(fallbackFiber)], {
+        concurrency: "unbounded",
+      }).pipe(
+        Effect.flatMap(([primaryExit, fallbackExit]) => {
+          if (Exit.isFailure(primaryExit)) return Effect.failCause(primaryExit.cause);
+          if (Exit.isFailure(fallbackExit)) return Effect.failCause(fallbackExit.cause);
+          return Effect.never;
+        }),
+      );
+      const first = yield* Effect.raceAllFirst([
+        Deferred.await(primaryReady).pipe(Effect.as("primary" as const)),
+        Deferred.await(fallbackReady).pipe(Effect.as("fallback" as const)),
+        bothFailed,
+      ]);
+      if (first === "primary") {
+        return options.httpBaseUrl;
+      }
+
+      const primaryWon = yield* Deferred.await(primaryReady).pipe(
+        Effect.as(true),
+        Effect.timeoutOption(FALLBACK_PREFERENCE_GRACE),
+      );
+      if (Option.isSome(primaryWon)) {
+        return options.httpBaseUrl;
+      }
+      yield* logBackendProcessWarning("WSL backend answered only on the fallback address", {
+        primaryHttpBaseUrl: options.httpBaseUrl.href,
+        fallbackHttpBaseUrl: options.fallbackHttpBaseUrl.href,
+      });
+      return options.fallbackHttpBaseUrl;
+    }),
   );
 });
 
@@ -685,18 +755,13 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     httpBaseUrl: options.httpBaseUrl,
   };
   const readinessTimeout = options.readinessTimeout ?? DEFAULT_BACKEND_READINESS_TIMEOUT;
+  const readinessProbeOptions =
+    options.readinessProbe === undefined ? {} : { readinessProbe: options.readinessProbe };
   // A backend with a control fd reports readiness there itself, after its HTTP server is up.
   // Backends without the fd, such as WSL, are polled over HTTP and must pass their readiness probe.
-  const awaitReady =
-    options.bootstrap.desktopTelemetryControlFd === undefined
-      ? waitForHttpReady({
-          ...readinessContext,
-          timeout: readinessTimeout,
-          ...(options.readinessProbe === undefined
-            ? {}
-            : { readinessProbe: options.readinessProbe }),
-        })
-      : Deferred.await(serverReady).pipe(
+  const awaitReady: Effect.Effect<URL, BackendReadinessTimeoutError, HttpClient.HttpClient> =
+    options.bootstrap.desktopTelemetryControlFd !== undefined
+      ? Deferred.await(serverReady).pipe(
           Effect.timeoutOrElse({
             duration: readinessTimeout,
             orElse: () =>
@@ -709,11 +774,26 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
                 }),
               ),
           }),
-        );
+          Effect.as(options.httpBaseUrl),
+        )
+      : options.fallbackHttpBaseUrl === undefined
+        ? waitForHttpReady({
+            ...readinessContext,
+            timeout: readinessTimeout,
+            ...readinessProbeOptions,
+          }).pipe(Effect.as(options.httpBaseUrl))
+        : waitForPreferredHttpReady({
+            ...readinessContext,
+            fallbackHttpBaseUrl: options.fallbackHttpBaseUrl,
+            timeout: readinessTimeout,
+            ...readinessProbeOptions,
+          });
   // Cold WSL boots across /mnt/c can exceed one probe budget; retry while the backend is alive.
   const probeReadiness = Effect.fn("desktop.backendProcess.probeReadiness")(() =>
     awaitReady.pipe(
-      Effect.flatMap(() => options.onReady?.(handle.pid) ?? Effect.void),
+      Effect.flatMap(
+        (readyHttpBaseUrl) => options.onReady?.(readyHttpBaseUrl, handle.pid) ?? Effect.void,
+      ),
       Effect.as(true),
       Effect.catchTags({
         BackendReadinessTimeoutError: (error) =>
@@ -864,16 +944,18 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   const updateActiveRun = (runId: number, f: (run: ActiveBackendRun) => ActiveBackendRun) =>
     SubscriptionRef.update(state, withActiveRun(runId, f));
 
-  const snapshot = SubscriptionRef.get(state).pipe(
-    Effect.map((current): DesktopBackendSnapshot => ({
-      desiredRunning: current.desiredRunning,
-      ready: current.ready,
-      activePid: activePid(current.active),
-      restartAttempt: current.restartAttempt,
-      restartScheduled: Option.isSome(current.restartFiber),
-    })),
-  );
+  const snapshotOf = (current: BackendManagerState): DesktopBackendSnapshot => ({
+    desiredRunning: current.desiredRunning,
+    ready: current.ready,
+    activePid: activePid(current.active),
+    restartAttempt: current.restartAttempt,
+    restartScheduled: Option.isSome(current.restartFiber),
+  });
+  const snapshot = SubscriptionRef.get(state).pipe(Effect.map(snapshotOf));
   const currentConfig = SubscriptionRef.get(state).pipe(Effect.map((current) => current.config));
+  const configAndSnapshot = SubscriptionRef.get(state).pipe(
+    Effect.map((current) => ({ config: current.config, snapshot: snapshotOf(current) })),
+  );
 
   const cancelRestart = Effect.gen(function* () {
     const restartFiber = yield* SubscriptionRef.modify(state, (current) => [
@@ -927,8 +1009,19 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
             }
             return;
           }
+          const resolvedConfig = config.value;
+          // Keep a fallback route the previous run answered on published until the new run is ready.
+          const previousHttpBaseUrl = Option.match(current.config, {
+            onNone: () => undefined,
+            onSome: (previous) => previous.httpBaseUrl.href,
+          });
+          const publishedConfig =
+            previousHttpBaseUrl !== undefined &&
+            resolvedConfig.fallbackHttpBaseUrl?.href === previousHttpBaseUrl
+              ? { ...resolvedConfig, httpBaseUrl: resolvedConfig.fallbackHttpBaseUrl }
+              : resolvedConfig;
           const entryExists = yield* fileSystem
-            .exists(config.value.entryPath)
+            .exists(resolvedConfig.entryPath)
             .pipe(Effect.orElseSucceed(() => false));
 
           const resetFatalPreflightCounter =
@@ -938,13 +1031,13 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
             ...latest,
             desiredRunning: true,
             ready: false,
-            config: Option.some(config.value),
+            config: Option.some(publishedConfig),
             preflightFailureAttempt: resetFatalPreflightCounter
               ? 0
               : latest.preflightFailureAttempt,
           }));
 
-          const preflightFailure = config.value.preflightFailure;
+          const preflightFailure = resolvedConfig.preflightFailure;
           if (Option.isSome(preflightFailure)) {
             const { reason, fatal, retryLimit } = preflightFailure.value;
             if (!fatal && retryLimit === undefined) {
@@ -1002,7 +1095,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           );
 
           if (!entryExists) {
-            yield* scheduleRestart(`missing server entry at ${config.value.entryPath}`);
+            yield* scheduleRestart(`missing server entry at ${resolvedConfig.entryPath}`);
             return;
           }
 
@@ -1106,7 +1199,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                       desiredRunning: false,
                     }));
                     if (stateDirOwned) {
-                      yield* (spec.onStateDirOwned?.(config.value) ?? Effect.void).pipe(
+                      yield* (spec.onStateDirOwned?.(resolvedConfig) ?? Effect.void).pipe(
                         Effect.ignore,
                       );
                     } else {
@@ -1129,7 +1222,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           });
 
           const program = runBackendProcess({
-            ...config.value,
+            ...resolvedConfig,
             ...(spec.trackProcess === undefined ? {} : { trackProcess: spec.trackProcess }),
             desktopTelemetryStream: desktopTelemetryPublisher.encoded,
             desktopBrowserStream: desktopBrowserHost.events,
@@ -1146,7 +1239,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               yield* spec.onMigrationProgress?.(null) ?? Effect.void;
               outputDecoders = makeOutputDecoders();
               yield* backendOutputLog.beginSession({
-                details: `pid=${pid} port=${config.value.bootstrap.port} cwd=${config.value.cwd}`,
+                details: `pid=${pid} port=${resolvedConfig.bootstrap.port} cwd=${resolvedConfig.cwd}`,
               });
             }),
             onExitObserved: () =>
@@ -1154,54 +1247,61 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                 ...run,
                 exitObserved: true,
               })),
-            onReady: Effect.fn("desktop.backendInstance.onReady")(function* (pid) {
-              // Hold mutex across spec.onReady so stop/finalizeRun cannot run onShutdown before it fires.
-              const becameReady = yield* mutex.withPermits(1)(
-                Effect.gen(function* () {
-                  const isCurrentRun = yield* SubscriptionRef.modify(state, (latest) => {
-                    const activeRun = Option.getOrUndefined(latest.active);
-                    if (
-                      activeRun?.id !== runId ||
-                      !latest.desiredRunning ||
-                      activeRun.stopRequested ||
-                      activeRun.exitObserved
-                    ) {
-                      return [false, latest] as const;
+            onReady: Effect.fn("desktop.backendInstance.onReady")(
+              function* (readyHttpBaseUrl, pid) {
+                // Hold mutex across spec.onReady so stop/finalizeRun cannot run onShutdown before it fires.
+                const becameReady = yield* mutex.withPermits(1)(
+                  Effect.gen(function* () {
+                    const readyConfig =
+                      resolvedConfig.httpBaseUrl.href === readyHttpBaseUrl.href
+                        ? resolvedConfig
+                        : { ...resolvedConfig, httpBaseUrl: readyHttpBaseUrl };
+                    const isCurrentRun = yield* SubscriptionRef.modify(state, (latest) => {
+                      const activeRun = Option.getOrUndefined(latest.active);
+                      if (
+                        activeRun?.id !== runId ||
+                        !latest.desiredRunning ||
+                        activeRun.stopRequested ||
+                        activeRun.exitObserved
+                      ) {
+                        return [false, latest] as const;
+                      }
+
+                      return [
+                        true,
+                        {
+                          ...latest,
+                          restartAttempt: 0,
+                          ready: true,
+                          config: Option.some(readyConfig),
+                        },
+                      ] as const;
+                    });
+                    if (!isCurrentRun) {
+                      return false;
                     }
 
-                    return [
-                      true,
-                      {
-                        ...latest,
-                        restartAttempt: 0,
-                        ready: true,
-                      },
-                    ] as const;
-                  });
-                  if (!isCurrentRun) {
-                    return false;
-                  }
-
-                  yield* Ref.set(migrationProgress, null);
-                  yield* spec.onMigrationProgress?.(null) ?? Effect.void;
-                  yield* spec.onReady?.(config.value.httpBaseUrl, pid) ?? Effect.void;
-                  return true;
-                }),
-              );
-              if (!becameReady) {
-                return;
-              }
-              if (
-                config.value.runningDistro !== undefined &&
-                config.value.wslRuntimeId !== undefined
-              ) {
-                yield* wslEnvironment.pruneRuntimes(
-                  config.value.runningDistro,
-                  config.value.wslRuntimeId,
-                  config.value.wslT3Home ?? null,
+                    yield* Ref.set(migrationProgress, null);
+                    yield* spec.onMigrationProgress?.(null) ?? Effect.void;
+                    yield* spec.onReady?.(readyHttpBaseUrl, pid) ?? Effect.void;
+                    return true;
+                  }),
                 );
-              }
-            }),
+                if (!becameReady) {
+                  return;
+                }
+                if (
+                  resolvedConfig.runningDistro !== undefined &&
+                  resolvedConfig.wslRuntimeId !== undefined
+                ) {
+                  yield* wslEnvironment.pruneRuntimes(
+                    resolvedConfig.runningDistro,
+                    resolvedConfig.wslRuntimeId,
+                    resolvedConfig.wslT3Home ?? null,
+                  );
+                }
+              },
+            ),
             onReadinessFailure: Effect.fn("desktop.backendInstance.onReadinessFailure")(
               function* (error) {
                 if (
@@ -1449,6 +1549,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
     start,
     stop,
     currentConfig,
+    configAndSnapshot,
     snapshot,
     waitForReady,
   } satisfies DesktopBackendInstance;

@@ -608,7 +608,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const fileSystem = yield* FileSystem.FileSystem;
   const env = yield* HostProcess.Environment;
 
-  // wslhost loopback forwarding is unreliable on some Windows hosts; advertise the WSL IP instead.
+  // Keep the bind broad; reachability depends on the host network, not the listener address.
   const wslBindHost = "0.0.0.0";
 
   const bootstrap = {
@@ -680,10 +680,13 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     onNone: () => false,
     onSome: (ip) => isLocalHostIpv4(ip),
   });
-  const rendererHost = usesSharedNetworkStack
-    ? "127.0.0.1"
-    : Option.getOrElse(distroIp, () => "127.0.0.1");
-  const httpBaseUrl = new URL(`http://${rendererHost}:${input.port}`);
+  // Probe loopback first; on hosts where wslhost forwarding is unreliable, fall back to the
+  // distro address. In mirrored mode the distro address is a host address, so loopback is enough.
+  const httpBaseUrl = new URL(`http://127.0.0.1:${input.port}`);
+  const fallbackHttpBaseUrl =
+    usesSharedNetworkStack || Option.isNone(distroIp)
+      ? undefined
+      : new URL(`http://${distroIp.value}:${input.port}`);
 
   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
   const forwardedEnv: Record<string, string> = { [DESKTOP_HOST_SCOPE_ENV]: input.hostScope };
@@ -719,6 +722,7 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
     bootstrap,
     bootstrapDelivery: "stdin" as const,
     httpBaseUrl,
+    ...(fallbackHttpBaseUrl === undefined ? {} : { fallbackHttpBaseUrl }),
     // wsl.exe carries no control channel, so the backend proves over HTTP that it is this launch.
     readinessProbe: input.readiness.probe,
     ...(input.hostTailscaleServe === undefined

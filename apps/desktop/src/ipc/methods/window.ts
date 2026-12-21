@@ -213,8 +213,14 @@ export const getLocalEnvironmentBootstraps = DesktopIpc.makeSyncIpcMethod({
     const bootstraps: DesktopEnvironmentBootstrap[] = [];
     for (const instance of instances) {
       const isPrimary = instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID;
-      const config = yield* instance.currentConfig;
-      const snapshot = yield* instance.snapshot;
+      const configAndSnapshot =
+        instance.configAndSnapshot ??
+        Effect.gen(function* () {
+          const config = yield* instance.currentConfig;
+          const snapshot = yield* instance.snapshot;
+          return { config, snapshot };
+        });
+      const { config, snapshot } = yield* configAndSnapshot;
       if (Option.isNone(config) || Option.isSome(config.value.preflightFailure)) {
         const fatalPreflight =
           Option.isSome(config) &&

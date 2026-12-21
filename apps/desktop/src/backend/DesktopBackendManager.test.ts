@@ -115,6 +115,27 @@ function makeProcess(options?: {
   });
 }
 
+function makeExitingProcessSpawner(
+  onSpawn?: (exit: Deferred.Deferred<ChildProcessSpawner.ExitCode>) => Effect.Effect<void>,
+) {
+  return Layer.succeed(
+    ChildProcessSpawner.ChildProcessSpawner,
+    ChildProcessSpawner.make(() =>
+      Effect.gen(function* () {
+        const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        const finish = () =>
+          Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid);
+        yield* Effect.addFinalizer(finish);
+        yield* onSpawn?.(exit) ?? Effect.void;
+        return makeProcess({
+          exitCode: Deferred.await(exit),
+          kill: finish,
+        });
+      }),
+    ),
+  );
+}
+
 function responseForRequest(
   request: HttpClientRequest.HttpClientRequest,
   status: number,
@@ -145,7 +166,7 @@ interface MakeInstanceInput {
   readonly spawnerLayer: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>;
   readonly httpClientLayer?: Layer.Layer<HttpClient.HttpClient>;
   readonly backendOutputLog?: Partial<DesktopObservability.DesktopBackendOutputLogShape>;
-  readonly onReady?: Effect.Effect<void>;
+  readonly onReady?: Effect.Effect<void> | ((httpBaseUrl: URL) => Effect.Effect<void>);
   readonly onShutdown?: Effect.Effect<void>;
   readonly onStateDirOwned?: Effect.Effect<void>;
   readonly onMigrationProgress?: (
@@ -210,7 +231,12 @@ function makeTestInstance(input: MakeInstanceInput) {
     id: DesktopBackendManager.PRIMARY_INSTANCE_ID,
     label: Effect.succeed("Windows"),
     configResolve: input.configResolve ?? Effect.succeed(input.config ?? baseConfig),
-    ...(input.onReady ? { onReady: () => input.onReady! } : {}),
+    ...(input.onReady
+      ? {
+          onReady: (httpBaseUrl: URL) =>
+            typeof input.onReady === "function" ? input.onReady(httpBaseUrl) : input.onReady!,
+        }
+      : {}),
     ...(input.onShutdown ? { onShutdown: () => input.onShutdown! } : {}),
     ...(input.onStateDirOwned ? { onStateDirOwned: () => input.onStateDirOwned! } : {}),
     ...(input.onPreflightFailed ? { onPreflightFailed: input.onPreflightFailed } : {}),
@@ -1052,6 +1078,234 @@ describe("DesktopBackendManager", () => {
         assert.isTrue(Option.isNone(yield* Queue.poll(reports)));
       }
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  const readInstanceState = (instance: DesktopBackendManager.DesktopBackendInstance) =>
+    instance.configAndSnapshot ?? Effect.die("configAndSnapshot missing from test instance");
+
+  const routedPollingConfig = (
+    overrides?: Partial<DesktopBackendManager.DesktopBackendStartConfig>,
+  ): DesktopBackendManager.DesktopBackendStartConfig => ({
+    ...pollingConfig,
+    httpBaseUrl: new URL("http://127.0.0.1:3774"),
+    fallbackHttpBaseUrl: new URL("http://172.27.0.99:3774"),
+    readinessProbe: Effect.succeed({
+      path: "/launch-proof",
+      accept: (body) => Effect.succeed(body === "current launch"),
+    }),
+    ...overrides,
+  });
+
+  const layerRoutedHttpClient = (input: {
+    readonly loopback: Effect.Effect<{ readonly status: number; readonly body?: string }>;
+    readonly fallback: Effect.Effect<{ readonly status: number; readonly body?: string }>;
+    readonly onProbe?: (hostname: string) => Effect.Effect<void>;
+  }) =>
+    layerHttpClient((request) =>
+      Effect.gen(function* () {
+        const url = new URL(request.url);
+        const hostname = url.hostname;
+        yield* input.onProbe?.(hostname) ?? Effect.void;
+        const behavior =
+          hostname === "127.0.0.1"
+            ? input.loopback
+            : hostname === "172.27.0.99"
+              ? input.fallback
+              : Effect.die(`unexpected probe host ${hostname}`);
+        const { status, body } = yield* behavior;
+        return HttpClientResponse.fromWeb(request, new Response(body ?? "unavailable", { status }));
+      }),
+    );
+
+  const answer = (body = "current launch", delayMs?: number) =>
+    Effect.gen(function* () {
+      if (delayMs !== undefined) yield* Effect.sleep(Duration.millis(delayMs));
+      return { status: 200, body };
+    });
+
+  it.effect.each([
+    {
+      name: "only loopback answers",
+      loopback: answer(),
+      fallback: Effect.succeed({ status: 503 }),
+      expectedUrl: "http://127.0.0.1:3774/",
+    },
+    {
+      name: "only the distro IP answers",
+      loopback: Effect.succeed({ status: 503 }),
+      fallback: answer(),
+      expectedUrl: "http://172.27.0.99:3774/",
+    },
+    {
+      name: "both answer, loopback slower than the fallback",
+      loopback: answer("current launch", 200),
+      fallback: answer(),
+      expectedUrl: "http://127.0.0.1:3774/",
+    },
+  ])(
+    "WSL readiness probe order: $name, publishes that route",
+    ({ loopback, fallback, expectedUrl }) =>
+      Effect.gen(function* () {
+        const probes = yield* Ref.make<ReadonlyArray<string>>([]);
+        const readyUrl = yield* Deferred.make<URL>();
+        const instance = yield* makeTestInstance({
+          config: routedPollingConfig(),
+          onReady: (url) => Deferred.succeed(readyUrl, url).pipe(Effect.asVoid),
+          spawnerLayer: makeExitingProcessSpawner(),
+          httpClientLayer: layerRoutedHttpClient({
+            loopback,
+            fallback,
+            onProbe: (hostname) => Ref.update(probes, (hosts) => [...hosts, hostname]),
+          }),
+        });
+        yield* instance.start;
+        yield* TestClock.adjust(Duration.seconds(2));
+        // The fallback preference wait is scheduled from inside the first adjustment.
+        yield* TestClock.adjust(Duration.seconds(2));
+        assert.equal((yield* Deferred.await(readyUrl)).href, expectedUrl);
+
+        const { config, snapshot } = yield* readInstanceState(instance);
+        assert.equal(Option.getOrUndefined(config)?.httpBaseUrl.href, expectedUrl);
+        assert.isTrue(snapshot.ready);
+        const probedHosts = yield* Ref.get(probes);
+        if (expectedUrl.startsWith("http://127.0.0.1")) {
+          assert.include(probedHosts, "127.0.0.1");
+        } else {
+          assert.include(probedHosts, "172.27.0.99");
+        }
+        yield* instance.stop();
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("a fallback that cannot prove this launch never makes the backend ready", () =>
+    Effect.gen(function* () {
+      const reports = yield* Queue.unbounded<DesktopBackendManager.BackendStartupFailure>();
+      const readyCalls = yield* Ref.make(0);
+      const firstProbe = yield* Deferred.make<void>();
+      const instance = yield* makeTestInstance({
+        config: routedPollingConfig(),
+        onReady: () => Ref.update(readyCalls, (count) => count + 1).pipe(Effect.asVoid),
+        onStartupFailure: (failure) => Queue.offer(reports, failure).pipe(Effect.asVoid),
+        spawnerLayer: makeExitingProcessSpawner(),
+        httpClientLayer: layerRoutedHttpClient({
+          loopback: Effect.succeed({ status: 503 }),
+          fallback: answer("not this launch"),
+          onProbe: () => Deferred.succeed(firstProbe, undefined).pipe(Effect.asVoid),
+        }),
+      });
+      yield* instance.start;
+      yield* Deferred.await(firstProbe);
+      yield* TestClock.adjust(Duration.seconds(183));
+      yield* TestClock.adjust(Duration.seconds(5));
+
+      const failure = yield* Queue.take(reports);
+      assert.equal(failure.reason, "The server started but did not become ready in time.");
+      assert.equal(yield* Ref.get(readyCalls), 0);
+      const { config, snapshot } = yield* readInstanceState(instance);
+      assert.isFalse(snapshot.ready);
+      assert.equal(Option.getOrUndefined(config)?.httpBaseUrl.href, "http://127.0.0.1:3774/");
+      yield* instance.stop();
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("both routes failing with HTTP errors time out instead of hanging or readying", () =>
+    Effect.gen(function* () {
+      const reports = yield* Queue.unbounded<DesktopBackendManager.BackendStartupFailure>();
+      const probeError = yield* Ref.make(0);
+      const firstProbe = yield* Deferred.make<void>();
+      const instance = yield* makeTestInstance({
+        config: routedPollingConfig(),
+        onStartupFailure: (failure) => Queue.offer(reports, failure).pipe(Effect.asVoid),
+        spawnerLayer: makeExitingProcessSpawner(),
+        httpClientLayer: layerRoutedHttpClient({
+          loopback: Effect.succeed({ status: 500, body: "server error" }),
+          fallback: Effect.succeed({ status: 404, body: "not found" }),
+          onProbe: () =>
+            Ref.update(probeError, (count) => count + 1).pipe(
+              Effect.andThen(Deferred.succeed(firstProbe, undefined)),
+              Effect.asVoid,
+            ),
+        }),
+      });
+      yield* instance.start;
+      yield* Deferred.await(firstProbe);
+      yield* TestClock.adjust(Duration.seconds(179));
+      assert.isTrue(Option.isNone(yield* Queue.poll(reports)));
+      yield* TestClock.adjust(Duration.seconds(4));
+      yield* TestClock.adjust(Duration.seconds(4));
+
+      const failure = yield* Queue.take(reports);
+      assert.equal(failure.reason, "The server started but did not become ready in time.");
+      const { snapshot } = yield* readInstanceState(instance);
+      assert.isFalse(snapshot.ready);
+      assert.isAtLeast(yield* Ref.get(probeError), 1);
+      yield* instance.stop();
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps publishing the answered fallback route across a restart until loopback answers",
+    () =>
+      Effect.gen(function* () {
+        const loopbackAnswering = yield* Ref.make(false);
+        const spawnCount = yield* Ref.make(0);
+        const spawns = yield* Queue.unbounded<number>();
+        const exits = yield* Queue.unbounded<Deferred.Deferred<ChildProcessSpawner.ExitCode>>();
+        const readyUrls = yield* Queue.unbounded<string>();
+        const instance = yield* makeTestInstance({
+          config: routedPollingConfig(),
+          onReady: (url) => Queue.offer(readyUrls, url.href).pipe(Effect.asVoid),
+          spawnerLayer: makeExitingProcessSpawner((exit) =>
+            Effect.gen(function* () {
+              const spawn = yield* Ref.updateAndGet(spawnCount, (count) => count + 1);
+              yield* Queue.offer(spawns, spawn);
+              yield* Queue.offer(exits, exit);
+            }),
+          ),
+          httpClientLayer: layerRoutedHttpClient({
+            loopback: Ref.get(loopbackAnswering).pipe(
+              Effect.flatMap((answering) =>
+                answering ? answer() : Effect.succeed({ status: 503 }),
+              ),
+            ),
+            fallback: answer(),
+          }),
+        });
+        yield* instance.start;
+        assert.equal(yield* Queue.take(spawns), 1);
+        const firstExit = yield* Queue.take(exits);
+        yield* TestClock.adjust(Duration.seconds(2));
+        assert.equal(yield* Queue.take(readyUrls), "http://172.27.0.99:3774/");
+        const firstState = yield* readInstanceState(instance);
+        assert.equal(
+          Option.getOrUndefined(firstState.config)?.httpBaseUrl.href,
+          "http://172.27.0.99:3774/",
+        );
+        assert.isTrue(firstState.snapshot.ready);
+
+        // The backend exits and restarts while the previous published route was the fallback.
+        yield* Deferred.succeed(firstExit, ChildProcessSpawner.ExitCode(1));
+        yield* TestClock.adjust(Duration.millis(500));
+        assert.equal(yield* Queue.take(spawns), 2);
+        const duringRestart = yield* readInstanceState(instance);
+        assert.isFalse(duringRestart.snapshot.ready);
+        assert.equal(
+          Option.getOrUndefined(duringRestart.config)?.httpBaseUrl.href,
+          "http://172.27.0.99:3774/",
+        );
+
+        // The new run answers on loopback, so the published route follows it.
+        yield* Ref.set(loopbackAnswering, true);
+        yield* TestClock.adjust(Duration.seconds(1));
+        assert.equal(yield* Queue.take(readyUrls), "http://127.0.0.1:3774/");
+        const afterRestart = yield* readInstanceState(instance);
+        assert.isTrue(afterRestart.snapshot.ready);
+        assert.equal(
+          Option.getOrUndefined(afterRestart.config)?.httpBaseUrl.href,
+          "http://127.0.0.1:3774/",
+        );
+        yield* instance.stop();
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("the quit stop keeps waiting for a backend that outlasts its deadline", () =>

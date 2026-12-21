@@ -66,19 +66,25 @@ const readyWslConfig: DesktopBackendManager.DesktopBackendStartConfig = {
   runningDistro: "Ubuntu",
 };
 
+const readyWslSnapshot: DesktopBackendManager.DesktopBackendSnapshot = {
+  desiredRunning: true,
+  ready: true,
+  activePid: Option.some(123),
+  restartAttempt: 0,
+  restartScheduled: false,
+};
+
 const defaultWslInstance: DesktopBackendManager.DesktopBackendInstance = {
   id: DesktopBackendManager.BackendInstanceId("wsl:default"),
   label: Effect.succeed("WSL (default distro)"),
   start: Effect.void,
   stop: () => Effect.void,
   currentConfig: Effect.succeedSome(readyWslConfig),
-  snapshot: Effect.succeed({
-    desiredRunning: true,
-    ready: true,
-    activePid: Option.some(123),
-    restartAttempt: 0,
-    restartScheduled: false,
+  configAndSnapshot: Effect.succeed({
+    config: Option.some(readyWslConfig),
+    snapshot: readyWslSnapshot,
   }),
+  snapshot: Effect.succeed(readyWslSnapshot),
   waitForReady: () => Effect.succeed(true),
 };
 
@@ -122,6 +128,16 @@ describe("getLocalEnvironmentBootstraps", () => {
                 desktopBootstrapSecret: "desktop-secret",
               },
             }),
+            configAndSnapshot: Effect.succeed({
+              config: Option.some({
+                ...readyWslConfig,
+                bootstrap: {
+                  ...readyWslConfig.bootstrap,
+                  desktopBootstrapSecret: "desktop-secret",
+                },
+              }),
+              snapshot: readyWslSnapshot,
+            }),
           },
         ]),
       ),
@@ -147,11 +163,44 @@ describe("getLocalEnvironmentBootstraps", () => {
           {
             ...defaultWslInstance,
             snapshot: Effect.succeed({
-              desiredRunning: true,
+              ...readyWslSnapshot,
               ready: false,
-              activePid: Option.some(123),
-              restartAttempt: 0,
-              restartScheduled: false,
+            }),
+            configAndSnapshot: Effect.succeed({
+              config: Option.some(readyWslConfig),
+              snapshot: { ...readyWslSnapshot, ready: false },
+            }),
+          },
+        ]),
+      ),
+    ),
+  );
+
+  it.effect("publishes the fallback route when the backend answered on it", () =>
+    Effect.gen(function* () {
+      const result = yield* getLocalEnvironmentBootstraps.handler();
+
+      assert.deepEqual(result, [
+        {
+          id: "wsl:default",
+          label: "WSL (Ubuntu)",
+          runningDistro: "Ubuntu",
+          httpBaseUrl: "http://172.27.0.99:3774/",
+          wsBaseUrl: "ws://172.27.0.99:3774/",
+          bootstrapToken: "bootstrap-token",
+        },
+      ]);
+    }).pipe(
+      Effect.provide(
+        bootstrapsLayer([
+          {
+            ...defaultWslInstance,
+            configAndSnapshot: Effect.succeed({
+              config: Option.some({
+                ...readyWslConfig,
+                httpBaseUrl: new URL("http://172.27.0.99:3774"),
+              }),
+              snapshot: readyWslSnapshot,
             }),
           },
         ]),

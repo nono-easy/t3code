@@ -635,7 +635,8 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(config.bootstrap.tailscaleServeEnabled, false);
         assert.notProperty(config.bootstrap, "desktopTelemetryFd");
         assert.notProperty(config.bootstrap, "resourceMonitorPath");
-        assert.equal(config.httpBaseUrl.href, "http://172.27.0.99:5050/");
+        assert.equal(config.httpBaseUrl.href, "http://127.0.0.1:5050/");
+        assert.equal(config.fallbackHttpBaseUrl?.href, "http://172.27.0.99:5050/");
         assert.equal(config.env.OPENAI_API_KEY, "openai-key");
         assert.equal(config.env.ANTHROPIC_API_KEY, "anthropic-key");
         assert.equal(config.env.T3CODE_OTLP_PROTOCOL, "http/protobuf");
@@ -668,6 +669,52 @@ describe("DesktopBackendConfiguration", () => {
         }),
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "resolveWsl probes loopback first and uses the distro IP as fallback only in NAT mode",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-backend-config-test-",
+        });
+        const resolveWithDistroIp = (distroIp: string | null) =>
+          Effect.gen(function* () {
+            const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+            return yield* configuration.resolveWsl({ port: 5050, distro: null });
+          }).pipe(
+            Effect.provide(
+              layerBackendConfiguration().pipe(
+                Layer.provideMerge(layerServerExposure),
+                Layer.provideMerge(DesktopAppSettings.layerTest()),
+                Layer.provideMerge(DesktopWslServerTree.layerTest()),
+                Layer.provideMerge(
+                  DesktopWslEnvironment.layerTest({
+                    isAvailable: true,
+                    windowsToWslPath: () => Option.some("/mnt/c/repo/apps/server/src/index.ts"),
+                    getDistroIp: () => Option.fromNullishOr(distroIp),
+                  }),
+                ),
+                Layer.provideMerge(layerEnvironment(baseDir, { platform: "win32" })),
+              ),
+            ),
+          );
+
+        const nat = yield* resolveWithDistroIp("172.27.0.99");
+        assert.equal(nat.httpBaseUrl.href, "http://127.0.0.1:5050/");
+        assert.equal(nat.fallbackHttpBaseUrl?.href, "http://172.27.0.99:5050/");
+        assert.equal(nat.bootstrap.host, "0.0.0.0");
+
+        // 127.0.0.1 is one of this host's own addresses, like a mirrored-mode WSL address.
+        const mirrored = yield* resolveWithDistroIp("127.0.0.1");
+        assert.equal(mirrored.httpBaseUrl.href, "http://127.0.0.1:5050/");
+        assert.isUndefined(mirrored.fallbackHttpBaseUrl);
+
+        const unknown = yield* resolveWithDistroIp(null);
+        assert.equal(unknown.httpBaseUrl.href, "http://127.0.0.1:5050/");
+        assert.isUndefined(unknown.fallbackHttpBaseUrl);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it("resolvePrimaryLabel is runSync-safe against the real WSL availability probe", async () => {
